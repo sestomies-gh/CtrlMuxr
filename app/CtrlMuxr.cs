@@ -15,8 +15,8 @@ using System.Reflection;
 [assembly: AssemblyTitle("CtrlMuxr - game controller multiplexer")]
 [assembly: AssemblyProduct("CtrlMuxr")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 sestomies-gh")]
-[assembly: AssemblyVersion("1.16.0.0")]
-[assembly: AssemblyFileVersion("1.16.0.0")]
+[assembly: AssemblyVersion("1.17.0.0")]
+[assembly: AssemblyFileVersion("1.17.0.0")]
 
 namespace CtrlMuxr
 {
@@ -907,6 +907,16 @@ namespace CtrlMuxr
         ToolTip tip = new ToolTip();
         string dllName;             // proxy DLL to install, or null
         bool is64, usesWinmm;
+        ComboBox cmbApi = new ComboBox();                   // controller API: 0 = detect, 1 = DirectInput 8, 2 = DirectInput 1-7 (for games whose imports are hidden)
+
+        // Games whose controller API was measured from a proxy log although their exe hides its imports (packed/protected). exe name (lower case) -> proxy DLL.
+        static readonly Dictionary<string, string> KnownApi = new Dictionary<string, string>
+        {
+            { "needforspeedheat.exe", "dinput8.dll" }       // NFS Heat 2026-12-06: DirectInput 8 (W), x64 proxy loaded, game ran
+        };
+
+        // An exe whose import table is (nearly) empty: packed or protected, so the controller API cannot be read from it
+        static bool HiddenImports(PeInfo pe) { return pe.Imports.Count <= 3 && !pe.Has("kernel32.dll"); }
 
         readonly Func<string, string> listedGameOf;        // name of the listed game whose folder this is, or null
         string reinstallName, reinstallWheel;               // set when the proxy of a listed game is installed again
@@ -951,6 +961,12 @@ namespace CtrlMuxr
             Label l2 = new Label(); l2.Text = Loc.T("add.name"); l2.Left = 12; l2.Top = y + 4; l2.AutoSize = false; l2.Width = 250; l2.Height = 30;
             txtName.Left = 270; txtName.Top = y; txtName.Width = 300;
             y += 36;
+            Label lApi = new Label(); lApi.Text = Loc.T("add.apiforce"); lApi.Left = 12; lApi.Top = y + 4; lApi.AutoSize = false; lApi.Width = 250; lApi.Height = 30;
+            cmbApi.DropDownStyle = ComboBoxStyle.DropDownList; cmbApi.Left = 270; cmbApi.Top = y; cmbApi.Width = 300;
+            cmbApi.Items.AddRange(new object[] { Loc.T("add.apiforce.auto"), "DirectInput 8", "DirectInput 1–7" });
+            cmbApi.SelectedIndex = 0;
+            cmbApi.SelectedIndexChanged += delegate { Analyze(); };
+            y += 36;
             Label l3 = new Label(); l3.Text = Loc.T("add.wheel"); l3.Font = new Font(Font, FontStyle.Bold); l3.Left = 12; l3.Top = y + 4; l3.AutoSize = false; l3.Width = 250; l3.Height = 30;
             // default: the device with force feedback (the wheel); without one, the device with the most buttons
             int best = -1, bestBtn = -1;
@@ -984,7 +1000,7 @@ namespace CtrlMuxr
             lblInfo.Text = Loc.T("add.pick");
             ok.Text = Loc.T("add.install"); ok.Left = 540; ok.Top = y + 200; ok.Width = 110; ok.Enabled = false; ok.Click += delegate { Install(); };
             cancel.Text = Loc.T("add.cancel"); cancel.Left = 656; cancel.Top = y + 200; cancel.Width = 76; cancel.DialogResult = DialogResult.Cancel;
-            Controls.AddRange(new Control[] { l1, txtExe, browse, l2, txtName, l3, wheelPanel, wheelHint, lblInfo, ok, cancel });
+            Controls.AddRange(new Control[] { l1, txtExe, browse, l2, txtName, lApi, cmbApi, l3, wheelPanel, wheelHint, lblInfo, ok, cancel });
             Height = y + 200 + 78;
             CancelButton = cancel;
             tip.SetToolTip(txtExe, Loc.T("tt.add.exe")); tip.SetToolTip(browse, Loc.T("tt.add.exe")); tip.SetToolTip(txtName, Loc.T("tt.add.name"));
@@ -1040,12 +1056,22 @@ namespace CtrlMuxr
             else if (usesWinmm && pe.Has("msacm32.dll")) { dllName = "msacm32.dll"; api = "winmm (joyGetPos)"; }
             else if (usesWinmm) api = "winmm (joyGetPos)";
             else api = Loc.T("add.noapi");
+            // the imports cannot be trusted (packed/protected exe) or the user chose the API: forced choice > known game > hidden imports (assumed DirectInput 8)
+            string assumed = null;
+            int force = cmbApi.SelectedIndex;
+            string known;
+            if (force == 1) { dllName = "dinput8.dll"; api = "DirectInput 8"; assumed = Loc.T("add.forced"); }
+            else if (force == 2) { dllName = "dinput.dll"; api = "DirectInput 1–7"; assumed = Loc.T("add.forced"); }
+            else if (dllName == null && !usesWinmm && KnownApi.TryGetValue(Path.GetFileName(path).ToLowerInvariant(), out known))
+            { dllName = known; api = known == "dinput8.dll" ? "DirectInput 8" : "DirectInput 1–7"; assumed = Loc.T("add.known"); }
+            else if (dllName == null && !usesWinmm && HiddenImports(pe)) { dllName = "dinput8.dll"; api = "DirectInput 8"; assumed = Loc.T("add.hidden"); }
             if (string.IsNullOrEmpty(txtName.Text)) txtName.Text = Path.GetFileNameWithoutExtension(path);
             string folder = Path.GetDirectoryName(path);
             StringBuilder sb = new StringBuilder();
             sb.AppendLine(Loc.T("add.machine", is64 ? "x64" : "x86"));
             sb.AppendLine(Loc.T("add.api", api + (usesWinmm && pe.Has("dinput.dll") ? " + winmm" : "")));
             if (via != null) sb.AppendLine(Loc.T("add.via", via));
+            if (assumed != null) sb.AppendLine(assumed);
             if (dllName == null) sb.AppendLine(Loc.T("add.unsupported"));
             else
             {
@@ -1338,6 +1364,16 @@ namespace CtrlMuxr
                     int n;
                     if (k.StartsWith(dest + ".B", StringComparison.OrdinalIgnoreCase) && int.TryParse(k.Substring(dest.Length + 2), out n) && n >= 1 && n <= 128) btn[n - 1] = 0;
                 }
+            // a button of the wheel itself used as a source is moved: it leaves its old number (as the proxy does)
+            foreach (string k in ini.Keys("ButtonMap"))
+            {
+                if (!k.StartsWith(dest + ".B", StringComparison.OrdinalIgnoreCase)) continue;
+                foreach (string v in (ini.Get("ButtonMap", k) ?? "").Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    int m;
+                    if (v.StartsWith(dest + ".B", StringComparison.OrdinalIgnoreCase) && int.TryParse(v.Substring(dest.Length + 2), out m) && m >= 1 && m <= 128) btn[m - 1] = 0;
+                }
+            }
             foreach (string k in ini.Keys("ButtonMap"))
             {
                 int n;
@@ -1396,6 +1432,20 @@ namespace CtrlMuxr
                 if (adz > 0 && am > 0) am = adz + am * (1 - adz);
                 ax[a] = Clamp(center + sg * am * 32767.5 + 0.5);
             }
+        }
+    }
+
+    // A number that changes many times a second, drawn by the control itself: setting the text of a Label inside an
+    // auto-sized table took about 70 ms (measured on the Virtual device tab), this takes well under 1 ms.
+    class ValueText : Control
+    {
+        string v = "";
+        public ValueText() { SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.SupportsTransparentBackColor, true); BackColor = Color.Transparent; }
+        public override string Text { get { return v; } set { string t = value ?? ""; if (t != v) { v = t; Invalidate(); } } }
+        protected override void OnForeColorChanged(EventArgs e) { base.OnForeColorChanged(e); Invalidate(); }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            TextRenderer.DrawText(e.Graphics, v, Font, ClientRectangle, ForeColor, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
         }
     }
 
@@ -1724,7 +1774,8 @@ namespace CtrlMuxr
         ComboBox[] vdSrc = new ComboBox[8], vdMode = new ComboBox[8], vdSrc2 = new ComboBox[8];
         CheckBox[] vdInv = new CheckBox[8];
         Bar[] vdBar = new Bar[8];
-        Label[] vdVal = new Label[8], vdRange = new Label[8];
+        ValueText[] vdVal = new ValueText[8];
+        Label[] vdRange = new Label[8];
         Label[] vdBtn = new Label[128];
         Label vdRangeHead;                                          // "Range": shown only while the game runs (live min/max)
         Label[] vdEcho = new Label[8];                              // "-> X" next to the live bar; grey while the row has no source (held at the centre)
@@ -1763,10 +1814,12 @@ namespace CtrlMuxr
         // devices tab
         TabPage devTab = new TabPage(Loc.T("tab.devices"));
         ComboBox devBox = new NoWheelCombo();
-        Label devInfo = new Label(), movedLabel = new Label(), btnLast = new Label();
+        Label devInfo = new Label(), movedLabel = new Label(), btnLast = new Label(), povLabel = new Label();
         DRDevInfo[] devInfos = new DRDevInfo[0];
         bool devReadFailed;                                  // devread.dll could not be used: then no device is marked as missing
+        bool devListed;                                      // the devices have been enumerated at least once
         int devIdx = -1, devReads, lastBtn = -1, devButtons;
+        int povShown = -1;                                   // D-pad value in povLabel (-1 = centred)
         Label[] axLabel = new Label[8];
         Bar[] axBar = new Bar[8];
         Label[] axVal = new Label[8];
@@ -2504,6 +2557,9 @@ namespace CtrlMuxr
         // puts the working copy `ini` into every tab (without reading the file again, so a draft stays a draft)
         void RefreshUiFromIni()
         {
+            // the source lists mark missing devices, so the connected ones must be known even if the game was already running when
+            // the app started (then nothing else reads them). Once per run; "Refresh" on the Devices tab looks again.
+            if (ini != null && !devListed) EnumDevices();
             FillShapeDevices();
             RefreshAxisLabels();
             ReadShapeToUi();
@@ -2688,7 +2744,7 @@ namespace CtrlMuxr
         // ---------------------------------------------------------------- devices tab (live test + naming)
         void BuildDevicesTab()
         {
-            Panel top = new Panel(); top.Dock = DockStyle.Top; top.Height = 70;
+            Panel top = new Panel(); top.Dock = DockStyle.Top; top.Height = 76;
             devBox.DropDownStyle = ComboBoxStyle.DropDownList; devBox.Left = 10; devBox.Top = 8; devBox.Width = 420;
             devBox.SelectedIndexChanged += delegate { OnDeviceSelected(); };
             Button refresh = new Button(); refresh.Text = Loc.T("dev.refresh"); refresh.Left = 440; refresh.Top = 7; refresh.Width = 80;
@@ -2721,11 +2777,12 @@ namespace CtrlMuxr
 
             Panel bp = new Panel(); bp.Dock = DockStyle.Top; bp.Height = 30;
             btnLast.Left = 10; btnLast.Top = 8; btnLast.Width = 330; btnLast.Text = Loc.T("dev.pressbtn");
+            povLabel.Left = 556; povLabel.Top = 8; povLabel.Width = 130;   // empty until the D-pad is pressed once
             btnName.Left = 350; btnName.Top = 4; btnName.Width = 190; Native.Cue(btnName, Loc.T("common.nameq"));
             btnName.TextChanged += delegate { if (loadingNames || lastBtn < 0 || devIdx < 0) return; SaveName(BKey(lastBtn), btnName.Text); btnCell[lastBtn].Tag = btnName.Text; tip.SetToolTip(btnCell[lastBtn], BtnTip(lastBtn)); if ((btns[lastBtn] & 0x80) == 0) PaintBtn(lastBtn, false); };
-            Label legend = new Label(); legend.Text = Loc.T("dev.legend"); legend.Left = 556; legend.Top = 8; legend.AutoSize = false; legend.Height = 18; legend.UseCompatibleTextRendering = true; legend.ForeColor = SystemColors.GrayText;
+            Label legend = new Label(); legend.Text = Loc.T("dev.legend"); legend.Left = 694; legend.Top = 8; legend.AutoSize = false; legend.Height = 18; legend.UseCompatibleTextRendering = true; legend.ForeColor = SystemColors.GrayText;
             bp.Resize += delegate { legend.Width = Math.Max(120, bp.Width - legend.Left - 10); legend.Height = FitHeight(legend, legend.Width); bp.Height = Math.Max(30, legend.Top + legend.Height + 4); };
-            bp.Controls.Add(btnLast); bp.Controls.Add(btnName); bp.Controls.Add(legend);
+            bp.Controls.Add(btnLast); bp.Controls.Add(povLabel); bp.Controls.Add(btnName); bp.Controls.Add(legend);
 
             FlowLayoutPanel cells = new FlowLayoutPanel(); cells.Dock = DockStyle.Fill; cells.Padding = new Padding(10, 2, 10, 2); cells.AutoScroll = true;
             for (int b = 0; b < 128; b++)
@@ -2776,6 +2833,7 @@ namespace CtrlMuxr
         void EnumDevices()
         {
             string keep = DevKey;
+            devListed = true;
             try
             {
                 DRDevInfo[] arr = new DRDevInfo[16];
@@ -2830,7 +2888,7 @@ namespace CtrlMuxr
         {
             devIdx = devBox.SelectedIndex;
             if (devIdx < 0 || devIdx >= devInfos.Length) return;
-            devReads = 0; lastBtn = -1;
+            devReads = 0; lastBtn = -1; povShown = -1; povLabel.Text = "";
             if (string.IsNullOrEmpty(names.Get(string.Format("{0:X4}:{1:X4}", devInfos[devIdx].vid, devInfos[devIdx].pid), "Name")))
                 names.Set(string.Format("{0:X4}:{1:X4}", devInfos[devIdx].vid, devInfos[devIdx].pid), "Name", devInfos[devIdx].name.Trim());
             int rc = DevRead.DR_Open(devIdx, Handle);
@@ -2857,6 +2915,15 @@ namespace CtrlMuxr
 
         static int CountBits(int m) { int c = 0; while (m != 0) { c += m & 1; m >>= 1; } return c; }
 
+        // first POV (D-pad) of a device: hundredths of a degree clockwise from up, low word FFFF = centred
+        static string PovText(int pov)
+        {
+            if ((pov & 0xFFFF) == 0xFFFF) return Loc.T("dev.pov", "–");
+            string[] dirs = Loc.T("dev.povdirs").Split(',');
+            int d = ((pov + 2250) / 4500) % 8;
+            return Loc.T("dev.pov", d >= 0 && d < dirs.Length ? dirs[d] : pov.ToString());
+        }
+
         void DevTick()
         {
             if (devIdx < 0 || tabs.SelectedTab != devTab) return;
@@ -2880,6 +2947,7 @@ namespace CtrlMuxr
             }
             for (int i = 0; i < 8; i++) axLabel[i].BackColor = i == best ? Color.Gold : Color.Transparent;
             movedLabel.Text = best >= 0 ? Loc.T("dev.moving", AxisNames[best]) : "";
+            if (povs[0] != povShown) { povShown = povs[0]; povLabel.Text = PovText(povShown); }   // written only on change
             for (int b = 0; b < 128; b++)
             {
                 bool down = (btns[b] & 0x80) != 0, was = (btnPrev[b] & 0x80) != 0;
@@ -3287,6 +3355,10 @@ namespace CtrlMuxr
                 vdSaveTimer.Stop(); SaveVirtual();
                 IniFile gp = IniFile.Load(iniPath2);
                 Chk(sb, "preset G27: gas Y, brake Rz, clutch S1 inverted, others masked, identity G27", (gp.Get("AxisMap", "346E:0002.Y") ?? "").EndsWith("invert") && (gp.Get("AxisMap", "346E:0002.Rz") ?? "").EndsWith("invert") && (gp.Get("AxisMap", "346E:0002.S1") ?? "").EndsWith("invert") && gp.Get("AxisMap", "346E:0002.Z") == null && (gp.Get("Mask", "346E:0002") ?? "").Contains("Z") && (gp.Get("Identity", "346E:0002") ?? "").StartsWith("046D:C29B"));
+                ApplyPresetCore(5);
+                vdSaveTimer.Stop(); SaveVirtual();
+                IniFile g9 = IniFile.Load(iniPath2);
+                Chk(sb, "preset G29: same axes as the G27, identity G29", (g9.Get("AxisMap", "346E:0002.Y") ?? "").EndsWith("invert") && (g9.Get("AxisMap", "346E:0002.Rz") ?? "").EndsWith("invert") && (g9.Get("AxisMap", "346E:0002.S1") ?? "").EndsWith("invert") && (g9.Get("Identity", "346E:0002") ?? "").StartsWith("046D:C24F"));
             }
             // button source list: sized by the device, named and mapped buttons always shown, "only named" keeps just those
             Chk(sb, "buttons: beyond the device's count hidden, named/mapped shown", !ButtonShown(5, 4, false, false, false) && ButtonShown(3, 4, false, false, false) && ButtonShown(9, 4, true, false, false) && ButtonShown(9, 4, false, true, false));
@@ -3294,6 +3366,7 @@ namespace CtrlMuxr
             names.Set("FFFF:0001", "Buttons", "4"); names.Set("FFFF:0002", "Buttons", "128");
             Chk(sb, "buttons: remembered count (max 32; unknown = 32)", BtnCount("FFFF:0001") == 4 && BtnCount("FFFF:0002") == 32 && BtnCount("FFFF:0003") == 32);
             names.RemoveSection("FFFF:0001"); names.RemoveSection("FFFF:0002");
+            Chk(sb, "D-pad: directions and centre", PovText(0) != PovText(9000) && PovText(35999) == PovText(0) && PovText(-1) == PovText(65535) && PovText(-1).EndsWith("–"));
             Chk(sb, "a device that is not connected is marked", !Connected("FFFF:0001") || devReadFailed);
             sb.AppendLine(sb.ToString().Contains("FAIL") ? "FAILED" : "ALL OK");
             return sb.ToString();
@@ -3309,7 +3382,7 @@ namespace CtrlMuxr
             Panel top = new Panel(); top.Dock = DockStyle.Top; top.Height = 146;
             Label pl = new Label(); pl.Text = Loc.T("vd.preset"); pl.Left = 10; pl.Top = 12; pl.AutoSize = true;
             presetBox.DropDownStyle = ComboBoxStyle.DropDownList; presetBox.Left = pl.Left + pl.PreferredWidth + 16; presetBox.Top = 8; presetBox.Width = 330; presetBox.DropDownWidth = 560;
-            presetBox.Items.AddRange(new object[] { Loc.T("vd.preset0"), Loc.T("vd.preset1"), Loc.T("vd.preset2"), Loc.T("vd.preset3"), Loc.T("vd.preset4") });
+            presetBox.Items.AddRange(new object[] { Loc.T("vd.preset0"), Loc.T("vd.preset1"), Loc.T("vd.preset2"), Loc.T("vd.preset3"), Loc.T("vd.preset4"), Loc.T("vd.preset5") });
             presetBox.SelectedIndex = 0;
             // choosing a layout only describes it; the table changes when the button is pressed and confirmed
             presetBox.SelectedIndexChanged += delegate { UpdatePresetInfo(); };
@@ -3360,7 +3433,7 @@ namespace CtrlMuxr
                 cell2.Controls.Add(vdSrc2[i]); cell2.Controls.Add(vdDig[i]);
                 Label outEcho = new Label(); outEcho.Text = "\u2192 " + AxisNames[i]; outEcho.AutoSize = false; outEcho.Width = 44; outEcho.Height = 24; outEcho.TextAlign = ContentAlignment.MiddleLeft; outEcho.Font = new Font(Font, FontStyle.Bold); outEcho.Margin = new Padding(0, 3, 0, 3); vdEcho[i] = outEcho;
                 vdBar[i] = new Bar(); vdBar[i].Width = 110; vdBar[i].Margin = new Padding(3, 6, 3, 4); vdBar[i].Dim = true;
-                vdVal[i] = new Label(); vdVal[i].ForeColor = DimText; vdVal[i].Text = "-"; vdVal[i].AutoSize = false; vdVal[i].Width = 46; vdVal[i].Height = 24; vdVal[i].TextAlign = ContentAlignment.MiddleRight;
+                vdVal[i] = new ValueText(); vdVal[i].ForeColor = DimText; vdVal[i].Text = "-"; vdVal[i].Width = 46; vdVal[i].Height = 24;
                 vdRange[i] = new Label(); vdRange[i].Text = ""; vdRange[i].AutoSize = false; vdRange[i].Width = 74; vdRange[i].Height = 24; vdRange[i].TextAlign = ContentAlignment.MiddleLeft; vdRange[i].ForeColor = SystemColors.GrayText;
                 EventHandler changed = delegate(object sender, EventArgs ev)
                 {
@@ -3798,7 +3871,7 @@ namespace CtrlMuxr
                 int[] outs = new int[] { 1, 2, 3, 4 };      // Y Z Rx Ry
                 for (int k = 0; k < 4; k++) if (sources[k] > 0) { vdSrc[outs[k]].SelectedIndex = sources[k]; vdMode[outs[k]].SelectedIndex = p == 3 ? 1 : 0; }
             }
-            else if (p == 4)     // Logitech G27 as the game's own table has it: gas Y, brake Rz, clutch S1, all inverted (rest at the maximum)
+            else if (p == 4 || p == 5)     // Logitech G27 (4) / G29 (5) as the game's own table has it: gas Y, brake Rz, clutch S1, all inverted (rest at the maximum)
             {
                 int[] sources = new int[] { gas, brake, clutch };
                 int[] outs = new int[] { 1, 5, 7 };         // Y Rz S1
@@ -3819,17 +3892,18 @@ namespace CtrlMuxr
             }
             vdLoading = false;
             VdChanged();
-            if (p == 4) SetIdentityG27();
+            if (p == 4) SetPresetIdentity("046D:C29B");
+            if (p == 5) SetPresetIdentity("046D:C24F");
         }
 
-        // the G27 layout also makes the game see a G27 (its table is chosen by the controller's product id)
-        void SetIdentityG27()
+        // the G27 / G29 layout also makes the game see that wheel (its table is chosen by the controller's product id)
+        void SetPresetIdentity(string vidPid)
         {
             if (cur == null || ini == null || DestKey == null) return;
             try
             {
                 if (!dirty) ini = IniFile.Load(IniPath);
-                ini.Set("Identity", DestKey, IdentityValues[IdentityValues.Length - 1]);
+                ini.Set("Identity", DestKey, Array.Find(IdentityValues, delegate(string v) { return v.StartsWith(vidPid); }));
                 CommitIni();
                 RefreshAdvanced();
             }
@@ -4009,7 +4083,7 @@ namespace CtrlMuxr
         // ---------------------------------------------------------------- buttons tab ([ButtonMap]: button of one device -> button of the game's wheel)
         void BuildButtonsTab()
         {
-            Label intro = new Label(); intro.Text = Loc.T("btn.intro"); intro.Dock = DockStyle.Top; intro.Height = 96; intro.Padding = new Padding(10, 8, 230, 0); intro.ForeColor = SystemColors.GrayText;
+            Label intro = new Label(); intro.Text = Loc.T("btn.intro"); intro.Dock = DockStyle.Top; intro.Height = 128; intro.Padding = new Padding(10, 8, 230, 0); intro.ForeColor = SystemColors.GrayText;
             TableLayoutPanel t = new TableLayoutPanel();
             t.Dock = DockStyle.Top; t.AutoSize = true; t.ColumnCount = 5; t.Padding = new Padding(8, 4, 8, 0);
             btnTable = t;
@@ -4304,7 +4378,7 @@ namespace CtrlMuxr
             analyseBtns.Add(b);
             // under the button: short text that wraps to two lines, the long explanation is in the tooltip
             CheckBox lc = new CheckBox();
-            lc.Text = Loc.T("an.log"); lc.AutoSize = false; lc.Width = b.Width; lc.Height = 32; lc.Top = b.Top + b.Height + 2;
+            lc.Text = Loc.T("an.log"); lc.AutoSize = false; lc.Width = b.Width; lc.Height = 40; lc.Top = b.Top + b.Height + 2;
             lc.CheckAlign = ContentAlignment.TopLeft; lc.TextAlign = ContentAlignment.TopLeft;
             lc.Enabled = ini != null; lc.Checked = ini != null && (ini.Get("Log", "Always") ?? "0").Trim() != "0";
             lc.CheckedChanged += delegate { SaveLogOpt(lc); };
@@ -4602,7 +4676,7 @@ namespace CtrlMuxr
         ComboBox advIdentity = new NoWheelCombo(), advDevType = new NoWheelCombo();
         bool advLoading;
         string advIdCustom, advTypeCustom;                 // a value written by hand that is not one of the choices: kept as it is
-        static readonly string[] IdentityValues = new string[] { "", "046D:C298 Logitech Driving Force Pro", "046D:CA03 Logitech MOMO Racing Force Feedback Wheel", "045E:0034 Microsoft SideWinder Force Feedback Wheel", "046D:C29B Logitech G27 Racing Wheel" };       // DFP ID from memory (hid-lg4ff / usb.ids), not checked; SideWinder FF Wheel 045E:0034 (3 axes, 8 buttons) from ffb-probe.com, one report; MOMO Racing CA03 read from a real wheel by the user
+        static readonly string[] IdentityValues = new string[] { "", "046D:C298 Logitech Driving Force Pro", "046D:CA03 Logitech MOMO Racing Force Feedback Wheel", "045E:0034 Microsoft SideWinder Force Feedback Wheel", "046D:C29B Logitech G27 Racing Wheel", "046D:C24F Logitech G29 Driving Force Racing Wheel" };       // G29 C24F: accepted by NFS Heat (2026-12-06); DFP ID from memory (hid-lg4ff / usb.ids), not checked; SideWinder FF Wheel 045E:0034 (3 axes, 8 buttons) from ffb-probe.com, one report; MOMO Racing CA03 read from a real wheel by the user
         const string DevTypeJoystick = "10114";
 
         int AdvHead(TableLayoutPanel t, int row, string title)
@@ -5180,7 +5254,7 @@ namespace CtrlMuxr
             if (args.Length > 1 && args[0] == "--addtest")
             {
                 StringBuilder sb = new StringBuilder();
-                string[] exes = new string[] { @"E:\Volvo S40 Racing\s40.exe", @"C:\Steam\steamapps\common\S" + "\u00e9" + @"bastien Loeb Rally EVO\SLRX64.exe", @"E:\DaytonaUSA\DAYTONA.EXE", @"E:\CMRally\Rally.exe", @"E:\Need For Speed 2 SE\NFS2SEN.EXE", @"C:\Windows\notepad.exe" };
+                string[] exes = new string[] { @"C:\Steam\steamapps\common\S" + "\u00e9" + @"bastien Loeb Rally EVO\SLRX64.exe", @"C:\Windows\notepad.exe" };
                 bool first = true;
                 foreach (string e in exes)
                 {
@@ -5293,6 +5367,14 @@ namespace CtrlMuxr
                     delegate(string dv) { return dv == "346E:0002" ? wheel : dv == "DDFD:5008" ? pedals : null; },
                     delegate(string dv) { return dv == "0079:0006" ? shifter : new byte[128]; }, ax, bt, has);
                 fail += Check(sb, "preview: shape, combine, half, invert, mask", Math.Abs(ax[0] - 36384) <= 1 && ax[1] == 0 && ax[2] == 32767 && ax[3] == 32767 && ax[4] == 55535);
+            {
+                IniFile mv = new IniFile();
+                mv.Set("ButtonMap", "346E:0002.B10", "346E:0002.B1"); mv.Set("ButtonMap", "346E:0002.B3", "346E:0002.B4"); mv.Set("ButtonMap", "346E:0002.B4", "346E:0002.B3");
+                byte[] wb = new byte[128]; wb[0] = 0x80; wb[2] = 0x80; wb[4] = 0x80;       // B1, B3 and B5 held
+                int[] ax2 = new int[8]; byte[] bt2 = new byte[128]; bool[] has2 = new bool[8];
+                Preview.Compute(mv, "346E:0002", delegate(string dv) { return new int[8]; }, delegate(string dv) { return wb; }, ax2, bt2, has2);
+                fail += Check(sb, "preview: an own button is moved, a swap works, the others pass", bt2[0] == 0 && bt2[9] == 0x80 && bt2[2] == 0 && bt2[3] == 0x80 && bt2[4] == 0x80);
+            }
                 fail += Check(sb, "preview: buttons from ButtonMap and AxisButton", bt[2] == 0x80 && bt[5] == 0x80 && bt[0] == 0);
                 fail += Check(sb, "preview: several sources on one button are OR-ed", bt[3] == 0x80 && bt[4] == 0 && bt[6] == 0x80);
                 try { File.Delete(pt); } catch { }

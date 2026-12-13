@@ -60,8 +60,8 @@ TRADEMARKS AND DISCLAIMER
 CtrlMuxr is an independent project. It is not affiliated with, endorsed by or sponsored by Moza
 Racing, Logitech, Microsoft, Valve (Steam) or any game developer or publisher. All product names,
 game titles, logos and trademarks (for example "Moza", "Logitech", "Driving Force", "MOMO",
-"SideWinder", "Windows", "DirectInput", "Steam") belong to their respective owners and are used
-only to describe compatibility. The "Logitech Driving Force" preset and the Identity list only
+"G27", "G29", "SideWinder", "Windows", "DirectInput", "Steam") belong to their respective owners and are used
+only to describe compatibility. The "Logitech G27" and "Logitech G29" ready layouts and the Identity list only
 mimic the names, IDs, button and axis layout of those devices; they do not contain any Logitech
 or Microsoft software.
 

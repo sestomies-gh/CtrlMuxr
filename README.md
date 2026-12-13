@@ -47,8 +47,9 @@ Pull requests with new languages are welcome.
 
 ## Requirements and limits
 
-* Windows 10/11 and .NET Framework 4.x (the app). The wheel and other devices must be DirectInput devices. Tested only on Windows 11 (x64); other Windows versions and Wine are untested. The 64-bit proxy has not been tested with a game.
+* Windows 10/11 and .NET Framework 4.x (the app). The wheel and other devices must be DirectInput devices. Tested only on Windows 11 (x64); other Windows versions and Wine are untested. The 64-bit proxy has been tested with only one game.
 * Games that read the controller through DirectInput 1–8, or through winmm if the game also loads `DINPUT.dll` or `MSACM32.dll` (a winmm-only game cannot be handled; the app says so), 32-bit and 64-bit.
+* Packed or protected game programs that hide their imports: the app assumes DirectInput 8, or you choose the API in "Add game". Whether the game accepts the proxy is not guaranteed.
 * Not for games that check or block replaced DLLs (anti-cheat, copy protection). Do not use it with online games that forbid modified DLLs.
 * Force feedback needs exclusive access to the wheel. If it is missing, run the app's **Exclusive access test**; the app's help (F1), section 6, lists what to try next.
 
@@ -59,7 +60,7 @@ Tested by the author with a Moza wheel and racing games from developers includin
 * **Proxy DLLs.** `dinput`, `dinput8` or `msacm32` in the game's folder (the app picks the one the game loads) let the game load the real system library and add the mapping on top; winmm joystick calls are handled by the same proxy. The mapping lives in `dinput_proxy.ini` beside it and is read while the game runs, except a few settings that apply at start.
 * **Mapping rules** (same order in the proxy and in the app's preview): mask → axis map → button map → axis-to-button → combine two axes → shape.
 * **Force feedback.** Effects pass to the real wheel as the game creates them. Per-game options are in `[FFB]` (`GainAsMagnitude`, `BlockSine`, `Boost`); the proxy also fixes DX5 effect types some games send.
-* **Identity.** The wheel can be shown to the game as a known wheel (Logitech Driving Force Pro, Logitech MOMO Racing, Logitech G27, Microsoft SideWinder FF Wheel). The Driving Force Pro ID is not checked on real hardware; the SideWinder ID (045E:0034) comes from a hardware database.
+* **Identity.** The wheel can be shown to the game as a known wheel (Logitech Driving Force Pro, Logitech MOMO Racing, Logitech G27/G29, Microsoft SideWinder FF Wheel). The Driving Force Pro ID is not checked on real hardware; the SideWinder ID (045E:0034) comes from a hardware database.
 
 ### Repository
 
@@ -89,8 +90,8 @@ CtrlMuxr is released under the [MIT License](LICENSE). The proxy DLLs contain on
 
 CtrlMuxr is an independent project. It is not affiliated with, endorsed by or sponsored by Moza Racing, Logitech,
 Microsoft, Valve (Steam) or any game developer or publisher. All product names, game titles, logos and trademarks
-(for example "Moza", "Logitech", "Driving Force", "G27", "MOMO", "SideWinder", "Windows", "DirectInput", "Steam") belong to their
-respective owners and are used only to describe compatibility. The "Logitech G27" ready layout and the Identity list
+(for example "Moza", "Logitech", "Driving Force", "G27", "G29", "MOMO", "SideWinder", "Windows", "DirectInput", "Steam") belong to their
+respective owners and are used only to describe compatibility. The "Logitech G27" and "Logitech G29" ready layouts and the Identity list
 only mimic the names, IDs, button and axis layout of those devices; they do not contain any Logitech or Microsoft software.
 
 The software is provided "as is", without warranty of any kind. Use is at your own risk. CtrlMuxr places a proxy DLL

@@ -342,6 +342,9 @@ struct Rec {
     int upgradeTries;
     bool acqSeen; DWORD acqHr, acqRep;  // last Acquire result logged for this device and how many identical ones followed (log rate limit)
     DWORD seq;                          // creation order of the object this row tracks (RecycleRec reuses the oldest row of a device, never the newest)
+#ifdef _WIN64
+    DWORD used;                         // GetTickCount() of the last read/Acquire: RecycleRec takes the row unused for longest
+#endif
 };
 #define MAX_REC 64                      // a game that recreates all its device objects on every device change makes 40+ per change
 static Rec g_rec[MAX_REC];
@@ -353,6 +356,12 @@ static Rec* FindRec(void* dev)
     for (int i = 0; i < g_nRec; i++) if (g_rec[i].dev == dev) return &g_rec[i];
     return NULL;
 }
+
+#ifdef _WIN64
+static void TouchRec(Rec* r) { if (r) r->used = GetTickCount(); }
+#else
+static void TouchRec(Rec*) {}
+#endif
 
 static const char* DevName(void* dev)
 {
@@ -718,13 +727,18 @@ static void BuildFormat()                 // standard DIJOYSTATE layout, same as
     g_df.dwFlags = DIDF_ABSAXIS; g_df.dwDataSize = sizeof(DIJOYSTATE); g_df.dwNumObjs = 44; g_df.rgodf = g_odf;
 }
 
-struct FindCtx { DWORD vid, pid; GUID g; bool found; };
+// A wheel with an [Identity] line shows up under the spoofed VID:PID in the proxy's own enumeration too, so a source search
+// accepts that one as well (the real one wins if both are seen).
+struct FindCtx { DWORD vid, pid; GUID g; bool found; bool hasAlias; DWORD avid, apid; bool aliasFound; GUID ag; };
 static BOOL CALLBACK FindCb(const DIDEVICEINSTANCEA* d, void* ref)
 {
     FindCtx* c = (FindCtx*)ref;
     if ((d->guidProduct.Data1 & 0xFFFF) == c->vid && (d->guidProduct.Data1 >> 16) == c->pid) {
         c->g = d->guidInstance; c->found = true;
         return DIENUM_STOP;
+    }
+    if (c->hasAlias && !c->aliasFound && (d->guidProduct.Data1 & 0xFFFF) == c->avid && (d->guidProduct.Data1 >> 16) == c->apid) {
+        c->ag = d->guidInstance; c->aliasFound = true;
     }
     return DIENUM_CONTINUE;
 }
@@ -761,7 +775,10 @@ static void InitSource(Src* s)            // g_cs held; retried every 3 s on fai
     void* di = NULL;
     if (FAILED(g_srcFactory(&di)) || !di) { LogErr("Source %04lX:%04lX: DirectInputCreate failed", s->vid, s->pid); return; }
     FindCtx fc = { s->vid, s->pid };
+    for (int i = 0; i < g_nId; i++)
+        if (g_id[i].vid == s->vid && g_id[i].pid == s->pid) { fc.hasAlias = true; fc.avid = g_id[i].nvid; fc.apid = g_id[i].npid; }
     ((SFnEnum)Slot(di, 4))(di, DIDEVTYPE_JOYSTICK, FindCb, &fc, DIEDFL_ATTACHEDONLY);
+    if (!fc.found && fc.aliasFound) { fc.g = fc.ag; fc.found = true; }
     if (!fc.found) {        // not connected when the game started: never poll again (every attempt enumerates all devices under g_cs and stalls the game's input call)
         s->gone = true;
         LogErr("Source %04lX:%04lX: device not connected at start - not polled again (connect it and restart the game)", s->vid, s->pid);
@@ -856,6 +873,14 @@ static LONG FromCommon(const Rec* r, int a, LONG c)
 static void ApplyMaps(const Rec* r, BYTE* data)    // g_cs held
 {
     bool done[MAX_SRC] = { false };
+    // [ButtonMap] with a button of the device itself as the source: read from the state the game is getting, never opened as a
+    // second device. Taken before anything is cleared, so that swapping two buttons works.
+    bool own[32] = { false };
+    for (int i = 0; i < g_nBmap; i++) {
+        const BMap& m = g_bmap[i];
+        if (m.dvid != r->vid || m.dpid != r->pid || g_src[m.src].vid != r->vid || g_src[m.src].pid != r->pid) continue;
+        if (BYTE* s = ButtonPtr(r, data, m.sbtn)) own[m.sbtn] = (*s & 0x80) != 0;
+    }
     for (int i = 0; i < g_nAmap; i++) {
         const AMap& m = g_amap[i];
         if (m.dvid != r->vid || m.dpid != r->pid) continue;
@@ -871,7 +896,10 @@ static void ApplyMaps(const Rec* r, BYTE* data)    // g_cs held
     // a game button can have several sources ([ButtonMap] and [AxisButton]): it is pressed while any of them is
     for (int i = 0; i < g_nBmap; i++) {
         const BMap& m = g_bmap[i];
-        if (m.dvid == r->vid && m.dpid == r->pid) if (BYTE* d = ButtonPtr(r, data, m.dbtn)) *d = 0;
+        if (m.dvid != r->vid || m.dpid != r->pid) continue;
+        if (BYTE* d = ButtonPtr(r, data, m.dbtn)) *d = 0;
+        if (g_src[m.src].vid == r->vid && g_src[m.src].pid == r->pid)    // a moved button leaves its old number (B1=...B1 keeps it)
+            if (BYTE* s = ButtonPtr(r, data, m.sbtn)) *s = 0;
     }
     for (int i = 0; i < g_nAbmap; i++) {
         const ABMap& m = g_abmap[i];
@@ -880,8 +908,13 @@ static void ApplyMaps(const Rec* r, BYTE* data)    // g_cs held
     for (int i = 0; i < g_nBmap; i++) {
         const BMap& m = g_bmap[i];
         if (m.dvid != r->vid || m.dpid != r->pid) continue;
-        if (!done[m.src]) { ReadSource(&g_src[m.src]); done[m.src] = true; }
-        if (g_src[m.src].st.rgbButtons[m.sbtn] & 0x80) if (BYTE* d = ButtonPtr(r, data, m.dbtn)) *d = 0x80;
+        bool pressed;
+        if (g_src[m.src].vid == r->vid && g_src[m.src].pid == r->pid) pressed = own[m.sbtn];
+        else {
+            if (!done[m.src]) { ReadSource(&g_src[m.src]); done[m.src] = true; }
+            pressed = (g_src[m.src].st.rgbButtons[m.sbtn] & 0x80) != 0;
+        }
+        if (pressed) if (BYTE* d = ButtonPtr(r, data, m.dbtn)) *d = 0x80;
     }
     for (int i = 0; i < g_nAbmap; i++) {
         const ABMap& m = g_abmap[i];
@@ -1249,6 +1282,7 @@ static HRESULT WINAPI H_GetDeviceState(void* self, DWORD cb, void* data)
     EnterCriticalSection(&g_cs);
     CheckHotkey();
     Rec* r = FindRec(self);
+    TouchRec(r);
     if (r) {
         bool fmt = r->fmtKnown && cb == r->fmtSize;      // state buffer has the layout the game selected
         if (fmt) {                                       // track raw axes (before masking)
@@ -1309,6 +1343,7 @@ static HRESULT WINAPI H_GetDeviceData(void* self, DWORD cbObj, DIDEVICEOBJECTDAT
     HRESULT hr = ((PFN_GetData)Orig(self, 10))(self, cbObj, d, pdw, flags);
     EnterCriticalSection(&g_cs);
     Rec* r = FindRec(self);
+    TouchRec(r);
     if (r) {
         r->dataCalls++;
         if (r->dataCalls <= 3)
@@ -1551,6 +1586,7 @@ static HRESULT WINAPI H_Acquire(void* self)
     DWORD rep = 0, prevHr = 0;
     EnterCriticalSection(&g_cs);
     Rec* ra = FindRec(self);
+    TouchRec(ra);
     if (ra) {
         if (ra->acqSeen && ra->acqHr == (DWORD)hr) { ra->acqRep++; quiet = true; }
         else { rep = ra->acqRep; prevHr = ra->acqHr; ra->acqRep = 0; ra->acqHr = (DWORD)hr; ra->acqSeen = true; }
@@ -1929,8 +1965,17 @@ static HRESULT WINAPI H_GetDeviceInfoW(void* self, DIDEVICEINSTANCEW* di)
     return hr;
 }
 
+#ifdef _WIN64
+static ULONG WINAPI H_Release(void*);
+#endif
+
 static void PatchDeviceSlots(void* dev)
 {
+#ifdef _WIN64
+    // x64: free rows from the start. NFS Heat recreates its devices every 1.5 s but keeps reading the object it made at start-up,
+    // so a full table must not happen (x86: installed only once the table is full, see RecycleRec).
+    PatchSlot(dev, 2, (void*)H_Release);
+#endif
     PatchSlot(dev, 15, g_wide ? (void*)H_GetDeviceInfoW : (void*)H_GetDeviceInfo);
     PatchSlot(dev, 0, (void*)H_QueryInterface);
     PatchSlot(dev, 3, (void*)H_GetCapabilities);
@@ -1966,7 +2011,8 @@ static HRESULT WINAPI H_QueryInterface(void* self, const GUID* riid, void** ppv)
     return hr;
 }
 
-// Installed only once the record table has been full (see RecycleRec), so games that never fill it are not affected.
+// x86: installed only once the record table has been full (see RecycleRec), so games that never fill it are not affected.
+// x64: installed for every device (PatchDeviceSlots).
 // When the object is destroyed (refcount 0) its row is freed (dev = NULL) and PatchDevice reuses it.
 typedef ULONG (WINAPI *PFN_Release)(void*);
 static ULONG WINAPI H_Release(void* self)
@@ -1979,6 +2025,9 @@ static ULONG WINAPI H_Release(void* self)
         Rec* r = FindRec(self);
         if (r) {
             r->dev = NULL;
+#ifdef _WIN64
+            if (g_liveOwner == r) g_liveOwner = NULL;   // the live view follows the next device that is read
+#endif
             static int logged;
             if (logged < 10) { logged++; Log("Release: row %d (%04lX:%04lX) freed", (int)(r - g_rec), r->vid, r->pid); }
         }
@@ -1993,10 +2042,14 @@ static void ResetRec(Rec* r, void* dev)
     for (int a = 0; a < 8; a++) r->axOfs[a] = -1;
     for (int b = 0; b < 128; b++) r->btnOfs[b] = -1;
     for (int a = 0; a < 8; a++) { r->axMin[a] = 0; r->axMax[a] = 65535; }
+#ifdef _WIN64
+    r->used = GetTickCount();
+#endif
 }
 
 // g_cs held; the table is full (the game recreates its device objects on every device change and objects are never released here).
 // Reuse the oldest row of the same physical device (VID/PID): its old object has most likely been replaced. Other devices' rows are left alone.
+// x64: the row unused for longest instead of the oldest (a game may keep reading the object it created first).
 static Rec* RecycleRec(void* dev)
 {
     PatchSlot(dev, 2, (void*)H_Release);        // from now on destroyed objects free their rows (idempotent per vtable)
@@ -2013,7 +2066,11 @@ static Rec* RecycleRec(void* dev)
     if (got) {
         int old = -1;                           // the oldest row of this device: the game's live object is the newest one, not the first in the table
         for (int i = 0; i < g_nRec; i++)
+#ifdef _WIN64
+            if (g_rec[i].vid == vid && g_rec[i].pid == pid && g_rec[i].dev != dev && (old < 0 || (LONG)(g_rec[i].used - g_rec[old].used) < 0)) old = i;
+#else
             if (g_rec[i].vid == vid && g_rec[i].pid == pid && g_rec[i].dev != dev && (old < 0 || (LONG)(g_rec[i].seq - g_rec[old].seq) < 0)) old = i;
+#endif
         if (old >= 0) {
             LogErr("Rec table full: row %d (%04lX:%04lX) reused for the new object %p", old, vid, pid, dev);
             ResetRec(&g_rec[old], dev);
